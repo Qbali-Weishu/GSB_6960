@@ -11,13 +11,11 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <time.h>
-#include <sys/resource.h>
 
 #define MAX_PROCS 10000
 #define MAX_PATH 512
 #define MAX_CMDLINE 256
 #define MAX_INODE_MAP 65536
-#define MAX_PID 4194304
 
 #define DETECT_METHOD_PROC 0x01
 #define DETECT_METHOD_TASK 0x02
@@ -31,6 +29,7 @@ typedef struct {
     char cmdline[MAX_CMDLINE * 4];
     int detected_by;
     int is_thread;
+    int tgid_valid;
 } process_info_t;
 
 typedef struct {
@@ -151,7 +150,7 @@ int read_proc_tgid(pid_t pid, pid_t *tgid) {
     }
     
     fclose(fp);
-    return 0;
+    return -1;
 }
 
 int add_to_process_list(process_list_t *list, pid_t pid, int method) {
@@ -169,12 +168,17 @@ int add_to_process_list(process_list_t *list, pid_t pid, int method) {
     process_info_t *proc = &list->procs[list->count];
     proc->pid = pid;
     proc->detected_by = method;
+    proc->tgid_valid = 0;
     
-    if (read_proc_tgid(pid, &proc->tgid) < 0) {
-        proc->tgid = pid;
+    pid_t tgid;
+    if (read_proc_tgid(pid, &tgid) == 0) {
+        proc->tgid = tgid;
+        proc->tgid_valid = 1;
+        proc->is_thread = (pid != tgid);
+    } else {
+        proc->tgid = -1;
+        proc->is_thread = 0;
     }
-    
-    proc->is_thread = (proc->pid != proc->tgid);
     
     if (read_proc_comm(pid, proc->comm, sizeof(proc->comm)) < 0) {
         strcpy(proc->comm, "unknown");
@@ -204,10 +208,7 @@ int detect_from_proc(process_list_t *list) {
         
         pid_t pid = atoi(entry->d_name);
         
-        pid_t tgid;
-        if (read_proc_tgid(pid, &tgid) == 0 && pid == tgid) {
-            add_to_process_list(list, pid, DETECT_METHOD_PROC);
-        }
+        add_to_process_list(list, pid, DETECT_METHOD_PROC);
     }
     
     closedir(dir);
@@ -215,26 +216,27 @@ int detect_from_proc(process_list_t *list) {
     return 0;
 }
 
-int detect_from_task_list(process_list_t *list) {
+int detect_from_task_list(process_list_t *list, process_list_t *proc_list) {
     list->count = 0;
     
-    FILE *fp = fopen("/proc/sys/kernel/pid_max", "r");
-    int max_pid = MAX_PID;
-    if (fp) {
-        if (fscanf(fp, "%d", &max_pid) != 1) {
-            max_pid = MAX_PID;
-        }
-        fclose(fp);
-    }
+    DIR *dir;
+    struct dirent *entry;
     
-    log_message("INFO: Scanning PID range 1-%d for tasks...", max_pid);
+    dir = opendir("/proc");
+    if (!dir) {
+        log_message("ERROR: Cannot open /proc for task list detection");
+        return -1;
+    }
     
     char path[MAX_PATH];
     DIR *task_dir;
     struct dirent *task_entry;
     int scanned = 0;
     
-    for (pid_t pid = 1; pid <= max_pid && list->count < MAX_PROCS; pid++) {
+    while ((entry = readdir(dir)) != NULL && list->count < MAX_PROCS) {
+        if (!is_numeric(entry->d_name)) continue;
+        
+        pid_t pid = atoi(entry->d_name);
         scanned++;
         
         snprintf(path, sizeof(path), "/proc/%d/task", pid);
@@ -246,22 +248,21 @@ int detect_from_task_list(process_list_t *list) {
             
             pid_t tid = atoi(task_entry->d_name);
             
-            pid_t tgid;
-            if (read_proc_tgid(tid, &tgid) == 0) {
-                if (tid == tgid) {
-                    add_to_process_list(list, tid, DETECT_METHOD_TASK);
-                }
-            }
+            add_to_process_list(list, tid, DETECT_METHOD_TASK);
         }
         
         closedir(task_dir);
-        
-        if (scanned % 10000 == 0 && list->count > 0) {
-            log_message("INFO: Scanned %d PIDs, found %d processes so far...", scanned, list->count);
-        }
     }
     
-    log_message("INFO: Found %d processes via task scanning (scanned %d PIDs)", list->count, scanned);
+    closedir(dir);
+    
+    if (proc_list != NULL && proc_list->count > 0) {
+        log_message("INFO: Found %d processes via task scanning (from %d /proc entries)", 
+                   list->count, scanned);
+    } else {
+        log_message("INFO: Found %d processes via task scanning", list->count);
+    }
+    
     return 0;
 }
 
@@ -334,13 +335,12 @@ pid_t find_pid_by_inode(inode_map_t *map, unsigned long inode) {
     return -1;
 }
 
-int detect_from_ports(process_list_t *list) {
+int detect_from_ports(process_list_t *list, inode_map_t *inode_map) {
     list->count = 0;
     
-    inode_map_t inode_map;
-    if (build_inode_map(&inode_map) < 0) {
-        log_message("ERROR: Failed to build inode map");
-        return -1;
+    if (inode_map->count == 0) {
+        log_message("INFO: Inode map is empty, no processes with open sockets");
+        return 0;
     }
     
     FILE *fp;
@@ -375,7 +375,7 @@ int detect_from_ports(process_list_t *list) {
             
             if (inode == 0) continue;
             
-            pid_t pid = find_pid_by_inode(&inode_map, inode);
+            pid_t pid = find_pid_by_inode(inode_map, inode);
             if (pid > 0) {
                 add_to_process_list(list, pid, DETECT_METHOD_PORT);
             }
@@ -405,6 +405,11 @@ void merge_process_lists(process_list_t *result, process_list_t *lists[], int nu
             for (int k = 0; k < result->count; k++) {
                 if (result->procs[k].pid == pid) {
                     result->procs[k].detected_by |= lists[i]->procs[j].detected_by;
+                    if (!result->procs[k].tgid_valid && lists[i]->procs[j].tgid_valid) {
+                        result->procs[k].tgid = lists[i]->procs[j].tgid;
+                        result->procs[k].tgid_valid = 1;
+                        result->procs[k].is_thread = lists[i]->procs[j].is_thread;
+                    }
                     if (strcmp(result->procs[k].comm, "unknown") == 0 && 
                         strcmp(lists[i]->procs[j].comm, "unknown") != 0) {
                         strncpy(result->procs[k].comm, lists[i]->procs[j].comm, MAX_CMDLINE - 1);
@@ -445,15 +450,27 @@ void detect_anomalies(process_list_t *all_procs, config_t *config) {
     
     int suspicious_count = 0;
     int hidden_count = 0;
+    int skipped_threads = 0;
+    int skipped_unknown = 0;
     
     for (int i = 0; i < all_procs->count; i++) {
         process_info_t *proc = &all_procs->procs[i];
+        
+        if (!proc->tgid_valid) {
+            if (config->verbose) {
+                log_message("INFO: Skipping process PID=%d (TGID unknown, may have exited)", 
+                           proc->pid);
+            }
+            skipped_unknown++;
+            continue;
+        }
         
         if (proc->is_thread) {
             if (config->verbose) {
                 log_message("INFO: Skipping thread TID=%d (TGID=%d, comm=%s)", 
                            proc->pid, proc->tgid, proc->comm);
             }
+            skipped_threads++;
             continue;
         }
         
@@ -498,6 +515,8 @@ void detect_anomalies(process_list_t *all_procs, config_t *config) {
     log_message("========================================");
     log_message("SUMMARY");
     log_message("========================================");
+    log_message("Skipped threads: %d", skipped_threads);
+    log_message("Skipped processes (TGID unknown): %d", skipped_unknown);
     log_message("Suspicious processes (below threshold): %d", suspicious_count);
     log_message("Hidden processes (not in /proc): %d", hidden_count);
     log_message("");
@@ -516,8 +535,8 @@ void print_usage(const char *prog_name) {
     printf("\nOptions:\n");
     printf("  -m METHODS  Detection methods (comma-separated):\n");
     printf("                proc  - Traverse /proc filesystem (ps visibility check)\n");
-    printf("                task  - Scan all possible PIDs for /proc/[pid]/task (finds hidden)\n");
-    printf("                port  - Correlate network ports with processes (optimized)\n");
+    printf("                task  - Check /proc/[pid]/task for each visible PID\n");
+    printf("                port  - Correlate network ports with processes\n");
     printf("                all   - Use all methods (default)\n");
     printf("  -t THRESHOLD Alert threshold (1-3). Alert if detected by fewer methods.\n");
     printf("                Default: 2 (alert if detected by < 2 methods)\n");
@@ -607,6 +626,7 @@ int main(int argc, char *argv[]) {
     process_list_t proc_list = {0};
     process_list_t task_list = {0};
     process_list_t port_list = {0};
+    inode_map_t inode_map = {0};
     process_list_t *lists[3];
     int num_lists = 0;
     
@@ -619,16 +639,24 @@ int main(int argc, char *argv[]) {
     }
     
     if (config.methods & DETECT_METHOD_TASK) {
-        log_message("\n[2/3] Running task list scanning (PID range)...");
-        if (detect_from_task_list(&task_list) < 0) {
+        log_message("\n[2/3] Running task directory scanning...");
+        if (detect_from_task_list(&task_list, &proc_list) < 0) {
             log_message("ERROR: Failed to detect from task list");
         }
         lists[num_lists++] = &task_list;
     }
     
     if (config.methods & DETECT_METHOD_PORT) {
-        log_message("\n[3/3] Running port/socket correlation (optimized)...");
-        if (detect_from_ports(&port_list) < 0) {
+        log_message("\n[3/3] Running port/socket correlation...");
+        
+        if (inode_map.count == 0) {
+            log_message("INFO: Building inode map (once)...");
+            if (build_inode_map(&inode_map) < 0) {
+                log_message("ERROR: Failed to build inode map");
+            }
+        }
+        
+        if (detect_from_ports(&port_list, &inode_map) < 0) {
             log_message("ERROR: Failed to detect from ports");
         }
         lists[num_lists++] = &port_list;
